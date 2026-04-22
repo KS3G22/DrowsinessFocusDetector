@@ -31,6 +31,7 @@ let mediaStream = null;
 let animationFrameId = null;
 let lastVideoTime = -1;
 let audioContext = null;
+let modelReady = false;
 
 let eyesClosedStartTime = -1;
 let headDownStartTime = -1;
@@ -44,6 +45,9 @@ window.addEventListener("beforeunload", stopTracks);
 initialize();
 
 async function initialize() {
+    startButton.disabled = true;
+    startButton.textContent = "Loading...";
+
     if (!window.isSecureContext) {
         supportNote.textContent = "Camera access requires HTTPS or localhost. Open this page from a secure URL on iPhone.";
     }
@@ -51,17 +55,22 @@ async function initialize() {
     try {
         updateStatus("Loading model...", "Waiting to start", "-", "-", "Preparing MediaPipe face tracking...");
         faceLandmarker = await createFaceLandmarker();
+        modelReady = true;
+        startButton.disabled = false;
+        startButton.textContent = "Start Camera";
         updateStatus("Ready", "Tap Start Camera", "-", "-", "Model loaded. Safari may ask for permission when you start.");
     } catch (error) {
         console.error(error);
+        modelReady = false;
         updateStatus(
             "Model failed",
             "Could not load face model",
             "-",
             "-",
-            "Check your internet connection. The MediaPipe model is loaded from a remote URL."
+            "Check your internet connection or reload the page. Safari may also block the GPU path on some devices."
         );
         startButton.disabled = true;
+        startButton.textContent = "Model Failed";
     }
 }
 
@@ -70,11 +79,7 @@ async function createFaceLandmarker() {
         "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22/wasm"
     );
 
-    return FaceLandmarker.createFromOptions(filesetResolver, {
-        baseOptions: {
-            modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
-            delegate: "GPU"
-        },
+    const sharedOptions = {
         runningMode: "VIDEO",
         numFaces: 1,
         outputFaceBlendshapes: true,
@@ -82,11 +87,45 @@ async function createFaceLandmarker() {
         minFaceDetectionConfidence: 0.5,
         minFacePresenceConfidence: 0.5,
         minTrackingConfidence: 0.5
-    });
+    };
+
+    try {
+        return await FaceLandmarker.createFromOptions(filesetResolver, {
+            baseOptions: {
+                modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+                delegate: "GPU"
+            },
+            ...sharedOptions
+        });
+    } catch (gpuError) {
+        console.warn("GPU face landmarker failed, retrying with CPU.", gpuError);
+        updateStatus(
+            "Retrying model...",
+            "Preparing fallback",
+            "-",
+            "-",
+            "GPU initialization failed, so the app is retrying with a CPU model."
+        );
+
+        return FaceLandmarker.createFromOptions(filesetResolver, {
+            baseOptions: {
+                modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+                delegate: "CPU"
+            },
+            ...sharedOptions
+        });
+    }
 }
 
 async function startCameraFlow() {
-    if (!faceLandmarker) {
+    if (!modelReady || !faceLandmarker) {
+        updateStatus(
+            "Model not ready",
+            "Please wait",
+            "-",
+            "-",
+            "The face model is still loading. If this does not change, reload the page."
+        );
         return;
     }
 
@@ -102,6 +141,7 @@ async function startCameraFlow() {
     }
 
     startButton.disabled = true;
+    startButton.textContent = "Starting...";
 
     try {
         mediaStream = await navigator.mediaDevices.getUserMedia({
@@ -121,12 +161,14 @@ async function startCameraFlow() {
         stopButton.disabled = false;
         resetTimers();
         lastVideoTime = -1;
+        startButton.textContent = "Camera On";
         updateStatus("Camera running", "Looking for face...", "-", "-", "Front camera active.");
         resizeOverlay();
         loop();
     } catch (error) {
         console.error(error);
         startButton.disabled = false;
+        startButton.textContent = "Start Camera";
         updateStatus(
             "Camera error",
             "Could not start camera",
@@ -149,6 +191,7 @@ function stopCameraFlow() {
     lastVideoTime = -1;
 
     startButton.disabled = false;
+    startButton.textContent = "Start Camera";
     stopButton.disabled = true;
     updateStatus("Stopped", "Camera stopped", "-", "-", "You can start the camera again at any time.");
 }
@@ -398,8 +441,14 @@ function describeCameraError(error) {
     if (error?.name === "NotAllowedError") {
         return "Camera permission was denied.";
     }
+    if (error?.name === "NotReadableError") {
+        return "The camera is already being used by another app or browser tab.";
+    }
     if (error?.name === "NotFoundError") {
         return "No compatible camera was found.";
+    }
+    if (error?.name === "AbortError") {
+        return "Camera startup was interrupted. Try pressing Start Camera again.";
     }
     return error?.message || "Unknown camera error.";
 }
