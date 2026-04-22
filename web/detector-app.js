@@ -1,7 +1,3 @@
-import vision from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22/+esm";
-
-const { FaceLandmarker, FilesetResolver } = vision;
-
 const video = document.getElementById("video");
 const overlay = document.getElementById("overlay");
 const overlayContext = overlay.getContext("2d");
@@ -36,6 +32,7 @@ let lastDetectionTime = 0;
 let eyesClosedStartTime = -1;
 let headDownStartTime = -1;
 let lastAlertTime = 0;
+let visionModule = null;
 
 initialize();
 
@@ -51,15 +48,15 @@ function initialize() {
     if (!window.isSecureContext) {
         supportNote.textContent = "Camera access requires HTTPS or localhost. Open this page from a secure URL on iPhone.";
     } else {
-        supportNote.textContent = "This version starts the camera first, then loads face tracking in CPU mode for better Safari reliability.";
+        supportNote.textContent = "Version 7: the page now loads the detector lazily and reports model-loading errors clearly.";
     }
 
     updateStatus(
-        "Ready",
+        "Version 7 Ready",
         "Tap Start Camera",
         "-",
         "-",
-        "The app will start the camera first, then load face detection and drowsiness monitoring."
+        "Version 7 is active. The camera starts first, then the detector loads. If that load fails, the page will show a direct error."
     );
 }
 
@@ -104,8 +101,8 @@ async function startCameraFlow() {
 
         stopButton.disabled = false;
         startButton.textContent = "Camera On";
-
         resizeOverlay();
+
         updateStatus(
             "Camera running",
             "Live preview active",
@@ -165,25 +162,52 @@ async function createFaceLandmarker() {
         "Preparing analysis",
         "-",
         "-",
-        "Downloading the face model. This may take a few seconds on first load."
+        "Loading the detector library and model. If this fails, an error will appear here."
     );
 
-    const filesetResolver = await FilesetResolver.forVisionTasks(
-        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22/wasm"
-    );
+    try {
+        if (!visionModule) {
+            visionModule = await import("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22/+esm");
+        }
+    } catch (error) {
+        updateStatus(
+            "Detector import failed",
+            "Library load error",
+            "-",
+            "-",
+            "Safari could not load the MediaPipe library from jsDelivr. This is a network/privacy restriction issue, not a camera issue."
+        );
+        throw error;
+    }
 
-    return FaceLandmarker.createFromOptions(filesetResolver, {
-        baseOptions: {
-            modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
-            delegate: "CPU"
-        },
-        runningMode: "VIDEO",
-        numFaces: 1,
-        outputFaceBlendshapes: true,
-        minFaceDetectionConfidence: 0.5,
-        minFacePresenceConfidence: 0.5,
-        minTrackingConfidence: 0.5
-    });
+    try {
+        const { FaceLandmarker, FilesetResolver } = visionModule;
+        const filesetResolver = await FilesetResolver.forVisionTasks(
+            "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22/wasm"
+        );
+
+        return FaceLandmarker.createFromOptions(filesetResolver, {
+            baseOptions: {
+                modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+                delegate: "CPU"
+            },
+            runningMode: "VIDEO",
+            numFaces: 1,
+            outputFaceBlendshapes: true,
+            minFaceDetectionConfidence: 0.5,
+            minFacePresenceConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+    } catch (error) {
+        updateStatus(
+            "Detector model failed",
+            "Model load error",
+            "-",
+            "-",
+            "The MediaPipe library loaded, but the face model or WASM files could not be initialized."
+        );
+        throw error;
+    }
 }
 
 function startRenderLoop() {
@@ -256,17 +280,13 @@ function handleResults(results) {
     const headDown = headDownRatio >= 0 && headDownRatio > HEAD_DOWN_THRESHOLD;
 
     if (eyesClosed) {
-        if (eyesClosedStartTime < 0) {
-            eyesClosedStartTime = now;
-        }
+        if (eyesClosedStartTime < 0) eyesClosedStartTime = now;
     } else {
         eyesClosedStartTime = -1;
     }
 
     if (headDown) {
-        if (headDownStartTime < 0) {
-            headDownStartTime = now;
-        }
+        if (headDownStartTime < 0) headDownStartTime = now;
     } else {
         headDownStartTime = -1;
     }
@@ -312,20 +332,11 @@ function stopCameraFlow() {
     startButton.textContent = "Start Camera";
     stopButton.disabled = true;
 
-    updateStatus(
-        "Stopped",
-        "Camera stopped",
-        "-",
-        "-",
-        "You can start the camera again at any time."
-    );
+    updateStatus("Stopped", "Camera stopped", "-", "-", "You can start the camera again at any time.");
 }
 
 function stopTracks() {
-    if (!mediaStream) {
-        return;
-    }
-
+    if (!mediaStream) return;
     mediaStream.getTracks().forEach((track) => track.stop());
     mediaStream = null;
 }
@@ -340,7 +351,6 @@ function drawLandmarks(landmarks) {
     overlayContext.strokeStyle = "rgba(94, 234, 212, 0.95)";
     overlayContext.lineWidth = 1.5;
     overlayContext.fillStyle = "rgba(94, 234, 212, 0.85)";
-
     for (const landmark of landmarks) {
         const x = landmark.x * overlay.width;
         const y = landmark.y * overlay.height;
@@ -348,7 +358,6 @@ function drawLandmarks(landmarks) {
         overlayContext.arc(x, y, 1.4, 0, Math.PI * 2);
         overlayContext.fill();
     }
-
     overlayContext.restore();
 }
 
@@ -371,11 +380,7 @@ function drawGuide(label) {
 function resizeOverlay() {
     const width = video.videoWidth || video.clientWidth;
     const height = video.videoHeight || video.clientHeight;
-
-    if (!width || !height) {
-        return;
-    }
-
+    if (!width || !height) return;
     if (overlay.width !== width || overlay.height !== height) {
         overlay.width = width;
         overlay.height = height;
@@ -392,15 +397,9 @@ function getBlendshapeScore(categories, name) {
 }
 
 function averageEye(left, right) {
-    if (left >= 0 && right >= 0) {
-        return (left + right) / 2;
-    }
-    if (left >= 0) {
-        return left;
-    }
-    if (right >= 0) {
-        return right;
-    }
+    if (left >= 0 && right >= 0) return (left + right) / 2;
+    if (left >= 0) return left;
+    if (right >= 0) return right;
     return -1;
 }
 
@@ -413,78 +412,46 @@ function computeHeadDownRatio(landmarks) {
     const rightEyeCenter = averagePoint(RIGHT_EYE_INDICES.map((index) => landmarks[index]));
     const eyeMidpoint = averagePoint([leftEyeCenter, rightEyeCenter]);
 
-    if (!nose || !forehead || !chin || !eyeMidpoint) {
-        return -1;
-    }
-
+    if (!nose || !forehead || !chin || !eyeMidpoint) return -1;
     const faceHeight = Math.max(chin.y - forehead.y, 0.0001);
     return (nose.y - eyeMidpoint.y) / faceHeight;
 }
 
 function averagePoint(points) {
     const validPoints = points.filter(Boolean);
-    if (!validPoints.length) {
-        return null;
-    }
-
+    if (!validPoints.length) return null;
     const sum = validPoints.reduce(
-        (accumulator, point) => ({
-            x: accumulator.x + point.x,
-            y: accumulator.y + point.y
-        }),
+        (accumulator, point) => ({ x: accumulator.x + point.x, y: accumulator.y + point.y }),
         { x: 0, y: 0 }
     );
-
-    return {
-        x: sum.x / validPoints.length,
-        y: sum.y / validPoints.length
-    };
+    return { x: sum.x / validPoints.length, y: sum.y / validPoints.length };
 }
 
 async function ensureAudioContext() {
-    if (!audioContext) {
-        audioContext = new AudioContext();
-    }
-
-    if (audioContext.state === "suspended") {
-        await audioContext.resume();
-    }
+    if (!audioContext) audioContext = new AudioContext();
+    if (audioContext.state === "suspended") await audioContext.resume();
 }
 
 function triggerAlert() {
     playAlertTone();
-
-    if ("vibrate" in navigator) {
-        navigator.vibrate([220, 140, 220]);
-    }
-
+    if ("vibrate" in navigator) navigator.vibrate([220, 140, 220]);
     document.body.animate(
-        [
-            { filter: "brightness(1)" },
-            { filter: "brightness(1.22)" },
-            { filter: "brightness(1)" }
-        ],
+        [{ filter: "brightness(1)" }, { filter: "brightness(1.22)" }, { filter: "brightness(1)" }],
         { duration: 420, iterations: 1 }
     );
 }
 
 function playAlertTone() {
-    if (!audioContext) {
-        return;
-    }
-
+    if (!audioContext) return;
     const oscillator = audioContext.createOscillator();
     const gain = audioContext.createGain();
-
     oscillator.type = "square";
     oscillator.frequency.value = 880;
     gain.gain.setValueAtTime(0.001, audioContext.currentTime);
     gain.gain.exponentialRampToValueAtTime(0.08, audioContext.currentTime + 0.02);
     gain.gain.exponentialRampToValueAtTime(0.001, audioContext.currentTime + 0.45);
-
     oscillator.connect(gain);
     gain.connect(audioContext.destination);
-
     oscillator.start();
     oscillator.stop(audioContext.currentTime + 0.46);
 }
@@ -493,18 +460,10 @@ function describeCameraError(error) {
     if (error?.name === "NotAllowedError") {
         return "Camera permission was denied. Check Safari site permissions and iPhone Settings > Safari > Camera.";
     }
-    if (error?.name === "NotReadableError") {
-        return "The camera is already being used by another app or browser tab.";
-    }
-    if (error?.name === "NotFoundError") {
-        return "No compatible camera was found on this device.";
-    }
-    if (error?.name === "AbortError") {
-        return "Camera startup was interrupted. Try again.";
-    }
-    if (error?.name === "OverconstrainedError") {
-        return "The requested camera settings are not supported by this device.";
-    }
+    if (error?.name === "NotReadableError") return "The camera is already being used by another app or browser tab.";
+    if (error?.name === "NotFoundError") return "No compatible camera was found on this device.";
+    if (error?.name === "AbortError") return "Camera startup was interrupted. Try again.";
+    if (error?.name === "OverconstrainedError") return "The requested camera settings are not supported by this device.";
     return error?.message || "Unknown camera error.";
 }
 
@@ -527,7 +486,7 @@ function updateStatus(chip, status, eyes, head, notes) {
     headText.textContent = head;
     notesText.textContent = notes;
 
-    if (/drowsy/i.test(status) || /error/i.test(status) || /blocked/i.test(status)) {
+    if (/drowsy/i.test(status) || /error/i.test(status) || /blocked/i.test(status) || /failed/i.test(status)) {
         statusChip.style.background = "rgba(190, 24, 93, 0.82)";
     } else if (/warning/i.test(status)) {
         statusChip.style.background = "rgba(180, 83, 9, 0.82)";
